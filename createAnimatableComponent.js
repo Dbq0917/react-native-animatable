@@ -5,7 +5,11 @@ import wrapStyleTransforms from './wrapStyleTransforms';
 import getStyleValues from './getStyleValues';
 import flattenStyle from './flattenStyle';
 import createAnimation from './createAnimation';
-import { getAnimationByName, getAnimationNames } from './registry';
+import {
+  getAnimationByName,
+  getAnimationNames,
+  subscribeToAnimationRegistry,
+} from './registry';
 import EASING_FUNCTIONS from './easing';
 
 // These styles are not number based and thus needs to be interpolated
@@ -199,12 +203,27 @@ export default function createAnimatableComponent(WrappedComponent) {
       );
       let animationStyle = {};
       let compiledAnimation = {};
+      let missingAnimation = false;
       if (props.animation) {
-        compiledAnimation = getCompiledAnimation(props.animation);
-        animationStyle = makeInterpolatedStyle(
-          compiledAnimation,
-          animationValue,
-        );
+        if (typeof props.animation === 'string') {
+          compiledAnimation = getAnimationByName(props.animation) || {};
+          missingAnimation = !compiledAnimation;
+          if (!missingAnimation) {
+            animationStyle = makeInterpolatedStyle(
+              compiledAnimation,
+              animationValue,
+            );
+          }
+        } else {
+          compiledAnimation = getCompiledAnimation(props.animation);
+          animationStyle = makeInterpolatedStyle(
+            compiledAnimation,
+            animationValue,
+          );
+        }
+      }
+      if (missingAnimation) {
+        compiledAnimation = {};
       }
       this.state = {
         animationValue,
@@ -222,14 +241,94 @@ export default function createAnimatableComponent(WrappedComponent) {
         };
       }
       this.delayTimer = null;
+      this.mounted = false;
+      this.missingAnimation = missingAnimation;
+      this.registryUnsubscribe = subscribeToAnimationRegistry(
+        this.handleRegistryEvent,
+      );
 
       // Alias registered animations for backwards compatibility
       getAnimationNames().forEach((animationName) => {
-        if (!(animationName in this)) {
-          this[animationName] = this.animate.bind(this, animationName);
-        }
+        this.bindAnimationAlias(animationName);
       });
     }
+
+    bindAnimationAlias(animationName) {
+      if (animationName && !(animationName in this)) {
+        this[animationName] = this.animate.bind(this, animationName);
+      }
+    }
+
+    applyRegistryAnimation(compiledAnimation, animationName) {
+      const shouldStart = this.missingAnimation;
+      this.missingAnimation = false;
+      this.setState(
+        (state) => ({
+          animationStyle: makeInterpolatedStyle(
+            compiledAnimation,
+            state.animationValue,
+          ),
+          compiledAnimation,
+        }),
+        () => {
+          if (
+            shouldStart &&
+            this.mounted &&
+            typeof this.props.animation === 'string' &&
+            this.props.animation === animationName
+          ) {
+            this.props.onAnimationBegin();
+            this.startAnimation(
+              this.props.duration,
+              0,
+              this.props.iterationDelay,
+              (endState) => this.props.onAnimationEnd(endState),
+            );
+          }
+        },
+      );
+    }
+
+    handleRegistryEvent = (event) => {
+      const { name, type } = event;
+      if (type === 'restored') {
+        const animation = this.props.animation;
+        if (typeof animation === 'string') {
+          const restoredAnimation = getAnimationByName(animation);
+          if (restoredAnimation) {
+            this.applyRegistryAnimation(restoredAnimation, animation);
+          }
+        }
+        return;
+      }
+      if (!name) {
+        return;
+      }
+
+      if (type === 'registered') {
+        this.bindAnimationAlias(name);
+      }
+
+      const animation = this.props.animation;
+      if (typeof animation !== 'string' || animation !== name) {
+        return;
+      }
+
+      if (type === 'unregistered') {
+        this.missingAnimation = true;
+        this.state.animationValue.stopAnimation();
+        this.setState({
+          animationStyle: {},
+          compiledAnimation: {},
+        });
+        return;
+      }
+
+      const compiledAnimation = getAnimationByName(name);
+      if (compiledAnimation) {
+        this.applyRegistryAnimation(compiledAnimation, name);
+      }
+    };
 
     initializeTransitionState(transitionKeys) {
       const transitionValues = {};
@@ -299,9 +398,13 @@ export default function createAnimatableComponent(WrappedComponent) {
     }
 
     componentDidMount() {
+      this.mounted = true;
       const { animation, duration, delay, onAnimationBegin, iterationDelay } =
         this.props;
       if (animation) {
+        if (this.missingAnimation) {
+          return;
+        }
         const startAnimation = () => {
           onAnimationBegin();
           this.startAnimation(duration, 0, iterationDelay, (endState) =>
@@ -334,6 +437,23 @@ export default function createAnimatableComponent(WrappedComponent) {
         this.transitionTo(values, duration, easing, delay);
       } else if (!deepEquals(animation, this.props.animation)) {
         if (animation) {
+          if (
+            typeof animation === 'string' &&
+            !getAnimationByName(animation)
+          ) {
+            this.missingAnimation = true;
+            if (this.delayTimer) {
+              clearTimeout(this.delayTimer);
+              this.delayTimer = null;
+            }
+            this.state.animationValue.stopAnimation();
+            this.setState({
+              animationStyle: {},
+              compiledAnimation: {},
+            });
+            return;
+          }
+          this.missingAnimation = false;
           if (this.delayTimer) {
             this.setAnimation(animation);
           } else {
@@ -349,6 +469,11 @@ export default function createAnimatableComponent(WrappedComponent) {
     }
 
     componentWillUnmount() {
+      this.mounted = false;
+      if (this.registryUnsubscribe) {
+        this.registryUnsubscribe();
+        this.registryUnsubscribe = null;
+      }
       if (this.delayTimer) {
         clearTimeout(this.delayTimer);
       }
