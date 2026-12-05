@@ -289,7 +289,16 @@ function makeEntry(name, animation, options = {}) {
   let definition = options.definition || null;
   let compiledAnimation = animation;
 
-  if (!definition && isAnimationDefinition(animation)) {
+  if (definition) {
+    // The stored definition is what gets replayed later, for instance when a
+    // theme generation is pruned and the builtin copy takes over again, so the
+    // compiled form has to be derived from it even when the caller passed the
+    // definition explicitly. Keeping the raw definition here makes
+    // getAnimationByName return an unusable object.
+    if (isAnimationDefinition(definition)) {
+      compiledAnimation = createAnimation(definition);
+    }
+  } else if (isAnimationDefinition(animation)) {
     definition = animation;
     compiledAnimation = createAnimation(definition);
   }
